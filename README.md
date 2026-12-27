@@ -25,6 +25,7 @@ Async port scanning, service detection, network discovery, banner grabbing, SSL 
 - **DNS Enum** — Subdomain brute-force with custom wordlist
 - **Port Presets** — `top20`, `top100`, `top1000` port lists
 - **Port Exclusion** — `--exclude-ports 22,80-90` skips ports/ranges from `-p`, presets or the default scan
+- **Plain Console** — `--no-color` turns off colour and the banner even on a terminal (same effect as `NO_COLOR`, per run)
 
 ## Installation
 
@@ -124,6 +125,7 @@ python netsweep.py -t <DOMAIN> --scan-type dns --wordlist wordlist.txt
 | `--wordlist` | Wordlist for DNS subdomain brute-force | built-in list |
 | `--quiet` | Log to `netsweep.log` only, nothing on the console | false |
 | `--no-banner` | Do not print the ASCII banner on interactive runs | false |
+| `--no-color` | Never colour console output or print the banner, even on a TTY | false |
 | `--udp` | UDP port scan (DNS/NTP/SNMP payloads; silence reports `open\|filtered`) | false |
 | `--max-hosts` | Max addresses allowed in network discovery | `4096` |
 | `--timeout` | Per-port timeout in seconds (0.1-60) | `2` |
@@ -135,8 +137,18 @@ python netsweep.py -t <DOMAIN> --scan-type dns --wordlist wordlist.txt
 Progress is logged to the console and to `netsweep.log`. Use `--quiet` for
 file-only logging. On interactive runs (a TTY, `--format txt`) an ASCII
 banner is printed; it is suppressed when output is piped, with `--quiet`,
-`--no-banner`, `--format json`/`csv`, or when the `NO_COLOR` environment
-variable is set. Colour follows the same TTY/`NO_COLOR` rules.
+`--no-banner`, `--no-color`, `--format json`/`csv`, or when the
+`NO_COLOR` environment variable is set. Colour follows the same rules:
+`--no-color` is the per-run equivalent of `NO_COLOR`, for terminals or
+log captures where setting an environment variable is awkward.
+
+```bash
+python netsweep.py -t lab.example --no-color
+```
+
+In auto mode the per-port follow-up checks (banner grab, web tech, SSL)
+run concurrently, bounded by `-c/--concurrency`, instead of one port at
+a time; findings still come back in port order.
 
 ## Output
 

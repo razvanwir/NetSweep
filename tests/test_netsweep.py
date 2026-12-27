@@ -805,3 +805,79 @@ class PresentationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoColorFlagTests(unittest.TestCase):
+    def test_parser_default_and_flag(self):
+        parser = netsweep.build_parser()
+        self.assertFalse(parser.parse_args(
+            ["-t", "127.0.0.1"]).no_color)
+        self.assertTrue(parser.parse_args(
+            ["-t", "127.0.0.1", "--no-color"]).no_color)
+
+    def test_no_color_suppresses_colour_and_banner_on_tty(self):
+        stream = _FakeTty()
+        self.assertFalse(netsweep.use_color(stream, {}, no_color=True))
+        self.assertFalse(netsweep.should_show_banner(
+            fmt="txt", stream=stream, environ={}, no_color=True))
+        self.assertFalse(netsweep.maybe_print_banner(
+            fmt="txt", stream=stream, environ={}, no_color=True))
+        self.assertEqual(stream.getvalue(), "")
+
+    def test_no_color_does_not_break_plain_banner_path(self):
+        # Without the flag the interactive banner still shows.
+        stream = _FakeTty()
+        self.assertTrue(netsweep.maybe_print_banner(
+            fmt="txt", stream=stream, environ={}))
+        self.assertIn("async network scanner", stream.getvalue())
+
+
+class AutoScanConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_enrichment_runs_concurrently_and_keeps_order(self):
+        ports = [{"port": p, "status": "open"}
+                 for p in (2222, 3333, 4444, 5555)]
+        active = 0
+        peak = 0
+
+        async def slow_banner(target, port, timeout=3.0):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            # Later ports finish first; findings must stay in order.
+            await asyncio.sleep(0.05 * (6000 - port) / 1000)
+            active -= 1
+            return f"SSH-2.0-OpenSSH_9.6 port {port}"
+
+        with mock.patch.object(
+                netsweep, "scan_ports",
+                new=mock.AsyncMock(return_value=ports)), \
+             mock.patch.object(netsweep, "grab_banner",
+                               side_effect=slow_banner):
+            results = await netsweep.auto_scan("127.0.0.1", concurrency=4)
+        self.assertEqual([f["port"] for f in results["findings"]],
+                         [2222, 3333, 4444, 5555])
+        self.assertGreater(peak, 1)  # not one port at a time
+        self.assertTrue(all(f["service"] == "SSH"
+                            for f in results["findings"]))
+
+    async def test_enrichment_respects_concurrency_limit(self):
+        ports = [{"port": p, "status": "open"} for p in range(2000, 2008)]
+        active = 0
+        peak = 0
+
+        async def slow_banner(target, port, timeout=3.0):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return ""
+
+        with mock.patch.object(
+                netsweep, "scan_ports",
+                new=mock.AsyncMock(return_value=ports)), \
+             mock.patch.object(netsweep, "grab_banner",
+                               side_effect=slow_banner):
+            results = await netsweep.auto_scan("127.0.0.1", concurrency=2)
+        self.assertEqual(len(results["findings"]), 8)
+        self.assertLessEqual(peak, 2)

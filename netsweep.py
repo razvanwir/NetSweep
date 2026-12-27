@@ -24,7 +24,7 @@ from pathlib import Path
 import aiohttp
 from netaddr import IPNetwork
 
-__version__ = "1.3.4"
+__version__ = "1.4.0"
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +73,10 @@ def _is_tty(stream) -> bool:
         return False
 
 
-def use_color(stream=None, environ=None) -> bool:
-    """Colour only on a TTY, and never when NO_COLOR is set (any value)."""
+def use_color(stream=None, environ=None, no_color: bool = False) -> bool:
+    """Colour only on a TTY, never with NO_COLOR set or --no-color."""
+    if no_color:
+        return False
     if stream is None:
         stream = sys.stdout
     if environ is None:
@@ -109,18 +111,19 @@ def separator(width: int = 60, stream=None) -> str:
 
 
 def should_show_banner(*, quiet: bool = False, fmt: str | None = None,
-                       no_banner: bool = False, stream=None,
-                       environ=None) -> bool:
+                       no_banner: bool = False, no_color: bool = False,
+                       stream=None, environ=None) -> bool:
     """Banner only on interactive runs.
 
-    Suppressed when stdout is piped, with --quiet or --no-banner, for the
-    machine-readable --format json/csv, and when NO_COLOR is set.
+    Suppressed when stdout is piped, with --quiet, --no-banner or
+    --no-color, for the machine-readable --format json/csv, and when
+    NO_COLOR is set.
     """
     if stream is None:
         stream = sys.stdout
     if environ is None:
         environ = os.environ
-    if no_banner or quiet:
+    if no_banner or quiet or no_color:
         return False
     if fmt in ("json", "csv"):
         return False
@@ -165,15 +168,16 @@ def enable_windows_ansi(platform: str | None = None) -> bool:
 
 
 def maybe_print_banner(*, quiet: bool = False, fmt: str | None = None,
-                       no_banner: bool = False, stream=None,
-                       environ=None) -> bool:
+                       no_banner: bool = False, no_color: bool = False,
+                       stream=None, environ=None) -> bool:
     """Print the banner if this run is interactive; return whether shown."""
     if stream is None:
         stream = sys.stdout
     if not should_show_banner(quiet=quiet, fmt=fmt, no_banner=no_banner,
-                              stream=stream, environ=environ):
+                              no_color=no_color, stream=stream,
+                              environ=environ):
         return False
-    color = use_color(stream, environ)
+    color = use_color(stream, environ, no_color=no_color)
     if color:
         enable_windows_ansi()
     print(render_banner(color=color,
@@ -212,7 +216,7 @@ class _ColorFormatter(logging.Formatter):
 
 
 def configure_logging(quiet: bool = False, stream=None,
-                      environ=None) -> None:
+                      environ=None, no_color: bool = False) -> None:
     """Log to a file, and to the console unless --quiet is given."""
     log_format = '%(asctime)s - %(levelname)s - %(message)s'
     handlers: list[logging.Handler] = []
@@ -225,7 +229,7 @@ def configure_logging(quiet: bool = False, stream=None,
         pass
     if not quiet:
         console_stream = sys.stderr if stream is None else stream
-        color = use_color(console_stream, environ)
+        color = use_color(console_stream, environ, no_color=no_color)
         if color:
             enable_windows_ansi()
         console_handler = logging.StreamHandler(console_stream)
@@ -614,10 +618,12 @@ def extract_title(html: str) -> str:
 def read_targets_file(path: str) -> list[str]:
     """Read scan targets from a file: one per line, # comments allowed."""
     targets = []
+    seen: set[str] = set()  # O(1) dedupe; list scan was O(n^2) on big files
     with open(path) as f:
         for line in f:
             line = line.split("#", 1)[0].strip()
-            if line and line not in targets:
+            if line and line not in seen:
+                seen.add(line)
                 targets.append(line)
     return targets
 
@@ -949,48 +955,18 @@ async def auto_scan(target: str, concurrency: int = 100,
     if open_ports:
         logger.info(separator(stream=sys.stderr))
 
-    findings = []
+    # Enrich open ports concurrently (bounded by the same concurrency
+    # limit as the scan): banner grabs and web/SSL checks used to run
+    # one port at a time, so a host with several slow services paid
+    # each timeout in series. gather keeps findings in port order.
+    semaphore = asyncio.Semaphore(max(1, concurrency))
 
-    for port_info in open_ports:
-        port = port_info["port"]
+    async def enrich(port_info):
+        async with semaphore:
+            return await _enrich_auto_port(target, port_info)
 
-        # Grab banner first so the service can be identified from it,
-        # not just from the port number.
-        banner = await grab_banner(target, port)
-        service = await detect_service(target, port, banner)
-        logger.info(f"  {status_symbol('open', sys.stderr)} {port:>5}/tcp "
-                    f"{'open':<13} {service}")
-
-        port_result = {"port": port, "service": service}
-        if banner:
-            port_result["banner"] = banner[:200]
-            version = extract_version(banner)
-            if version:
-                port_result["version"] = version
-            logger.info(f"     Banner: {banner[:80]}...")
-
-        # Service-specific enumeration. HTTPS ports get both the web
-        # fingerprint and the certificate details.
-        if port in HTTP_PORTS:
-            url = f"http://{target}" if port == 80 else f"http://{target}:{port}"
-            web_info = await detect_web_tech(url)
-            port_result["web"] = web_info
-            if web_info.get("tech_detected"):
-                logger.info(f"     Tech: {', '.join(web_info['tech_detected'])}")
-
-        if port in HTTPS_PORTS:
-            url = f"https://{target}" if port == 443 else f"https://{target}:{port}"
-            web_info = await detect_web_tech(url)
-            port_result["web"] = web_info
-            if web_info.get("tech_detected"):
-                logger.info(f"     Tech: {', '.join(web_info['tech_detected'])}")
-
-            ssl_info = await get_ssl_info(target, port)
-            port_result["ssl"] = ssl_info
-            if ssl_info.get("subject"):
-                logger.info(f"     SSL: {ssl_info['subject'].get('commonName', 'N/A')}")
-
-        findings.append(port_result)
+    findings = list(await asyncio.gather(
+        *(enrich(p) for p in open_ports)))
 
     return {
         "target": target,
@@ -999,6 +975,49 @@ async def auto_scan(target: str, concurrency: int = 100,
         "open_ports_count": len(open_ports),
         "findings": findings,
     }
+
+
+async def _enrich_auto_port(target: str, port_info: dict) -> dict:
+    """Banner + service-specific enumeration for one open port."""
+    port = port_info["port"]
+
+    # Grab banner first so the service can be identified from it,
+    # not just from the port number.
+    banner = await grab_banner(target, port)
+    service = await detect_service(target, port, banner)
+    logger.info(f"  {status_symbol('open', sys.stderr)} {port:>5}/tcp "
+                f"{'open':<13} {service}")
+
+    port_result = {"port": port, "service": service}
+    if banner:
+        port_result["banner"] = banner[:200]
+        version = extract_version(banner)
+        if version:
+            port_result["version"] = version
+        logger.info(f"     Banner: {banner[:80]}...")
+
+    # Service-specific enumeration. HTTPS ports get both the web
+    # fingerprint and the certificate details.
+    if port in HTTP_PORTS:
+        url = f"http://{target}" if port == 80 else f"http://{target}:{port}"
+        web_info = await detect_web_tech(url)
+        port_result["web"] = web_info
+        if web_info.get("tech_detected"):
+            logger.info(f"     Tech: {', '.join(web_info['tech_detected'])}")
+
+    if port in HTTPS_PORTS:
+        url = f"https://{target}" if port == 443 else f"https://{target}:{port}"
+        web_info = await detect_web_tech(url)
+        port_result["web"] = web_info
+        if web_info.get("tech_detected"):
+            logger.info(f"     Tech: {', '.join(web_info['tech_detected'])}")
+
+        ssl_info = await get_ssl_info(target, port)
+        port_result["ssl"] = ssl_info
+        if ssl_info.get("subject"):
+            logger.info(f"     SSL: {ssl_info['subject'].get('commonName', 'N/A')}")
+
+    return port_result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1032,6 +1051,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--no-banner', action='store_true',
                         help='Do not print the ASCII banner on interactive '
                              'runs (unrelated to --banner banner grabbing)')
+    parser.add_argument('--no-color', action='store_true',
+                        help='Never colour console output or print the '
+                             'banner, even on a TTY (same effect as '
+                             'setting NO_COLOR, without the env var)')
     parser.add_argument('--max-hosts', type=int, default=4096,
                         help='Refuse network scans larger than this many addresses')
     parser.add_argument('--udp', action='store_true',
@@ -1074,7 +1097,7 @@ async def main():
         parser.error("--timeout must be between 0.1 and 60 seconds")
     if args.output is None:
         args.output = f'scan_results.{args.format}'
-    configure_logging(quiet=args.quiet)
+    configure_logging(quiet=args.quiet, no_color=args.no_color)
 
     if args.aggressive:
         args.banner = True
@@ -1097,7 +1120,8 @@ async def main():
             parser.error(str(e))
         _check_exclude_ports(args, parser)
         maybe_print_banner(quiet=args.quiet, fmt=args.format,
-                           no_banner=args.no_banner)
+                           no_banner=args.no_banner,
+                           no_color=args.no_color)
         all_results = []
         for target in targets:
             args.target = target
@@ -1131,7 +1155,7 @@ async def main():
     _check_exclude_ports(args, parser)
 
     maybe_print_banner(quiet=args.quiet, fmt=args.format,
-                       no_banner=args.no_banner)
+                       no_banner=args.no_banner, no_color=args.no_color)
     results = await run_scan(args, parser)
     save_results(results, args.output, args.format)
 
