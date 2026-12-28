@@ -278,6 +278,14 @@ class SslInfoTests(unittest.IsolatedAsyncioTestCase):
                 info = await netsweep.get_ssl_info("127.0.0.1", port)
                 self.assertNotIn("error", info)
                 self.assertTrue(info["cipher"])
+                # CERT_NONE makes getpeercert() return {}; the DER
+                # decode must still surface the real certificate.
+                self.assertEqual(
+                    info["subject"].get("commonName"), "localhost")
+                self.assertEqual(
+                    info["issuer"].get("commonName"), "localhost")
+                self.assertTrue(info["valid_from"])
+                self.assertTrue(info["valid_until"])
             finally:
                 server.close()
                 await server.wait_closed()
@@ -881,3 +889,52 @@ class AutoScanConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             results = await netsweep.auto_scan("127.0.0.1", concurrency=2)
         self.assertEqual(len(results["findings"]), 8)
         self.assertLessEqual(peak, 2)
+
+
+class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
+    """Regressions from the 2026-12-28 audit."""
+
+    def test_ping_command_per_os(self):
+        self.assertEqual(
+            netsweep._ping_command("192.0.2.1", "Windows"),
+            ["ping", "-n", "1", "-w", "1000", "192.0.2.1"])
+        self.assertEqual(
+            netsweep._ping_command("192.0.2.1", "Darwin"),
+            ["ping", "-c", "1", "-W", "1000", "192.0.2.1"])
+        self.assertEqual(
+            netsweep._ping_command("192.0.2.1", "Linux"),
+            ["ping", "-c", "1", "-W", "1", "192.0.2.1"])
+
+    def test_url_host_brackets_ipv6(self):
+        self.assertEqual(netsweep._url_host("::1"), "[::1]")
+        self.assertEqual(netsweep._url_host("lab.example"), "lab.example")
+
+    async def test_scan_port_dns_failure_is_error_not_closed(self):
+        from unittest import mock
+        import socket as socket_module
+
+        async def fail(*a, **k):
+            raise socket_module.gaierror("no such host")
+
+        with mock.patch.object(netsweep.asyncio, "open_connection",
+                               side_effect=fail):
+            result = await netsweep.scan_port("nohost.invalid", 80)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("DNS", result["error"])
+
+    async def test_run_scan_dns_failure_exits_before_scanning(self):
+        from unittest import mock
+        import socket as socket_module
+
+        args = netsweep.build_parser().parse_args(
+            ["-t", "nohost.invalid", "-p", "80"])
+        args.scan_type = "port"
+
+        def fail(*a, **k):
+            raise socket_module.gaierror("no such host")
+
+        with mock.patch.object(netsweep.socket, "getaddrinfo",
+                               side_effect=fail):
+            with self.assertRaises(SystemExit) as ctx:
+                await netsweep.run_scan(args, netsweep.build_parser())
+        self.assertEqual(ctx.exception.code, 1)

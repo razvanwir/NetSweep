@@ -4,9 +4,7 @@
 
 > Fast async network scanner — port scanning, service detection, banner grabbing, SSL analysis and DNS enumeration.
 
-![stack](https://img.shields.io/badge/python-3.12%2B-0a0f0d?style=flat-square&logo=python&logoColor=3dff73) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square) ![tests](https://github.com/razvanwir/NetSweep/actions/workflows/tests.yml/badge.svg?style=flat-square)
-
-Async port scanning, service detection, network discovery, banner grabbing, SSL analysis, web tech detection, and automated enumeration.
+![stack](https://img.shields.io/badge/python-3.12%2B-0a0f0d?style=flat-square&logo=python&logoColor=3dff73) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square)
 
 > **Authorized use only.** Only scan systems you own or have explicit
 > permission to test. Unauthorized scanning may be illegal where you live.
@@ -152,19 +150,51 @@ a time; findings still come back in port order.
 
 ## Output
 
-Results are saved to `scan_results.json`:
+Console progress goes to stderr (and `netsweep.log`); results are
+saved to `scan_results.json` unless `-o`/`--format` say otherwise.
+A port scan of a lab host looks like:
+
+```text
+$ netsweep -t lab.example -p 22,80,443
+2026-12-28 10:15:00,000 - INFO - Scanning lab.example (3 TCP port(s))...
+2026-12-28 10:15:00,120 - INFO -   ✓     22/tcp open          SSH
+2026-12-28 10:15:00,121 - INFO -   ✓     80/tcp open          HTTP
+2026-12-28 10:15:00,122 - INFO -   ✓ Scan complete. Found 2 open port(s).
+2026-12-28 10:15:00,122 - INFO - Results saved to scan_results.json
+```
 
 ```json
 {
-  "target": "<TARGET>",
-  "scan_type": "<port|network|nbt|smb|dns|auto>",
-  "timestamp": "<TIMESTAMP>",
+  "target": "lab.example",
+  "scan_type": "port",
+  "timestamp": "2026-12-28T10:15:00.122000",
   "findings": [
-    {"port": <PORT>, "status": "open", "service": "<SERVICE>"},
-    {"port": <PORT>, "status": "open", "service": "<SERVICE>"}
+    {"port": 22, "status": "open", "service": "SSH"},
+    {"port": 80, "status": "open", "service": "HTTP"}
   ]
 }
 ```
+
+Exit code is `0` for a completed scan (even with no open ports),
+`1` when the target name does not resolve or a scan cannot run, and
+`2` for usage errors.
+
+## Limits
+
+- TCP connect scan only: no SYN/stealth scan, no OS fingerprinting.
+  Service names come from the port map unless `--banner`/`-A`
+  grabs a banner that identifies the service.
+- UDP silence is reported as `open|filtered`, never as proof a
+  service is listening.
+- SMB/NBT enumeration shells out to `smbclient`/`nmblookup`
+  (Linux/Kali packages); on Windows those scan types report the
+  tool as missing. Port, auto, network and DNS scans are pure
+  Python plus the system `ping`.
+- `--ssl-info` and the web-tech check only run on the known
+  HTTP/HTTPS ports, so a TLS service on a custom port is not
+  fingerprinted.
+- Verified on Linux; the Windows code paths (ping flags, ANSI
+  console) are unit-tested but not yet run on a live Windows host.
 
 ## Requirements
 
@@ -186,8 +216,8 @@ Run the test suite (localhost only, no external network needed):
 python -m unittest discover -s tests -v
 ```
 
-Tests also run in GitHub Actions on every pull request and on pushes to
-`main`, on Python 3.12 and 3.13.
+A GitHub Actions workflow is included (Python 3.12/3.13 on Linux);
+run the suite locally as above for a result you can see.
 
 Contributions are welcome. Please open an issue or a pull request, and add
 tests for new behavior.

@@ -18,13 +18,14 @@ import ssl
 import sys
 import ipaddress
 import os
+import platform
 from datetime import datetime
 from pathlib import Path
 
 import aiohttp
 from netaddr import IPNetwork
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 logger = logging.getLogger(__name__)
 
@@ -421,6 +422,11 @@ async def scan_port(target: str, port: int, timeout: float = 2.0) -> dict:
     except asyncio.TimeoutError:
         # No answer at all: likely filtered by a firewall, not refused.
         return {"port": port, "status": "filtered"}
+    except socket.gaierror as e:
+        # DNS failure is not "closed": every port would otherwise
+        # report closed for a host that does not exist.
+        return {"port": port, "status": "error",
+                "error": f"DNS resolution failed: {e}"}
     except (ConnectionRefusedError, OSError):
         return {"port": port, "status": "closed"}
     except Exception as e:
@@ -489,6 +495,9 @@ async def scan_udp_port(target: str, port: int, timeout: float = 2.0) -> dict:
                 "response_bytes": len(data)}
     except asyncio.TimeoutError:
         return {"port": port, "status": "open|filtered", "protocol": "udp"}
+    except socket.gaierror as e:
+        return {"port": port, "status": "error", "protocol": "udp",
+                "error": f"DNS resolution failed: {e}"}
     except ConnectionRefusedError:
         return {"port": port, "status": "closed", "protocol": "udp"}
     except OSError as e:
@@ -662,6 +671,133 @@ async def grab_banner(target: str, port: int, timeout: float = 3.0) -> str:
                 pass
 
 
+# --- Minimal DER certificate decoding -----------------------------------
+# getpeercert() returns {} when verification is off (CERT_NONE), which
+# is exactly the mode a scanner needs for self-signed/expired certs.
+# Decoding the DER form directly keeps issuer/subject/validity real
+# instead of silently empty. (Same approach as NetDiag.)
+
+_OID_NAMES = {
+    "2.5.4.3": "commonName", "2.5.4.5": "serialNumber",
+    "2.5.4.6": "countryName", "2.5.4.7": "localityName",
+    "2.5.4.8": "stateOrProvinceName", "2.5.4.9": "streetAddress",
+    "2.5.4.10": "organizationName",
+    "2.5.4.11": "organizationalUnitName",
+    "2.5.4.17": "postalCode",
+    "1.2.840.113549.1.9.1": "emailAddress",
+    "0.9.2342.19200300.100.1.25": "domainComponent",
+}
+_STRING_CODECS = {0x0C: "utf-8", 0x13: "ascii", 0x16: "ascii",
+                  0x14: "latin-1", 0x1A: "ascii", 0x1E: "utf-16-be",
+                  0x1C: "utf-32-be"}
+
+
+def _read_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    if offset >= len(data):
+        raise ValueError("truncated DER")
+    tag = data[offset]
+    offset += 1
+    if tag & 0x1F == 0x1F:
+        while data[offset] & 0x80:
+            offset += 1
+        offset += 1
+    if offset >= len(data):
+        raise ValueError("truncated DER")
+    first = data[offset]
+    offset += 1
+    if first & 0x80:
+        count = first & 0x7F
+        if count == 0 or count > 4 or offset + count > len(data):
+            raise ValueError("bad DER length")
+        length = int.from_bytes(data[offset:offset + count], "big")
+        offset += count
+    else:
+        length = first
+    end = offset + length
+    if end > len(data):
+        raise ValueError("truncated DER")
+    return tag, data[offset:end], end
+
+
+def _der_children(content: bytes) -> list[tuple[int, bytes]]:
+    children, offset = [], 0
+    while offset < len(content):
+        tag, value, offset = _read_tlv(content, offset)
+        children.append((tag, value))
+    return children
+
+
+def _decode_oid(content: bytes) -> str:
+    if not content:
+        raise ValueError("empty OID")
+    arcs = [min(content[0] // 40, 2)]
+    arcs.append(content[0] - arcs[0] * 40)
+    value = 0
+    for byte in content[1:]:
+        value = (value << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            arcs.append(value)
+            value = 0
+    return ".".join(str(arc) for arc in arcs)
+
+
+def _parse_der_name(content: bytes) -> dict:
+    name: dict = {}
+    for _set_tag, set_content in _der_children(content):
+        for _seq_tag, seq_content in _der_children(set_content):
+            oid_part, value_part = _der_children(seq_content)[:2]
+            oid = _decode_oid(oid_part[1])
+            codec = _STRING_CODECS.get(value_part[0], "utf-8")
+            name[_OID_NAMES.get(oid, oid)] = \
+                value_part[1].decode(codec, "replace")
+    return name
+
+
+def _parse_der_time(tag: int, content: bytes) -> str:
+    text = content.decode("ascii")
+    match = re.fullmatch(
+        r"(\d{2}|\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?"
+        r"(?:[.,]\d+)?(Z|[+-]\d{4})?", text)
+    if not match:
+        raise ValueError(f"bad certificate time {text!r}")
+    year = int(match.group(1))
+    if tag == 0x17:  # UTCTime two-digit year, RFC 5280 window
+        year += 2000 if year < 50 else 1900
+    from datetime import timezone, timedelta
+    moment = datetime(year, int(match.group(2)), int(match.group(3)),
+                      int(match.group(4)), int(match.group(5)),
+                      int(match.group(6) or 0), tzinfo=timezone.utc)
+    offset = match.group(7)
+    if offset and offset != "Z":
+        sign = 1 if offset[0] == "+" else -1
+        moment -= sign * timedelta(hours=int(offset[1:3]),
+                                   minutes=int(offset[3:5]))
+    return moment.strftime("%b %d %H:%M:%S %Y GMT")
+
+
+def _decode_cert_der(der: bytes) -> dict:
+    """Issuer/subject/validity dicts from a DER certificate.
+
+    Returns {} on any parse problem; callers keep the cipher either way.
+    """
+    try:
+        tag, cert, _ = _read_tlv(der, 0)
+        if tag != 0x30:
+            return {}
+        _tbs_tag, tbs, _ = _read_tlv(cert, 0)
+        fields = _der_children(tbs)
+        index = 1 if fields and fields[0][0] == 0xA0 else 0
+        validity = _der_children(fields[index + 3][1])
+        return {
+            "issuer": _parse_der_name(fields[index + 2][1]),
+            "subject": _parse_der_name(fields[index + 4][1]),
+            "valid_from": _parse_der_time(*validity[0]),
+            "valid_until": _parse_der_time(*validity[1]),
+        }
+    except (ValueError, IndexError, OverflowError):
+        return {}
+
+
 async def get_ssl_info(target: str, port: int = 443) -> dict:
     """Get SSL certificate info."""
     writer = None
@@ -682,14 +818,23 @@ async def get_ssl_info(target: str, port: int = 443) -> dict:
             return {"error": "Connection did not negotiate TLS"}
         cert = ssl_object.getpeercert()
         cipher = ssl_object.cipher()
-
-        return {
-            "issuer": dict(x[0] for x in cert.get('issuer', [])),
-            "subject": dict(x[0] for x in cert.get('subject', [])),
-            "valid_from": cert.get('notBefore', ''),
-            "valid_until": cert.get('notAfter', ''),
-            "cipher": cipher[0] if cipher else None,
-        }
+        if cert:
+            details = {
+                "issuer": dict(x[0] for x in cert.get('issuer', [])),
+                "subject": dict(x[0] for x in cert.get('subject', [])),
+                "valid_from": cert.get('notBefore', ''),
+                "valid_until": cert.get('notAfter', ''),
+            }
+        else:
+            # CERT_NONE: getpeercert() is {}, decode the DER form.
+            der = ssl_object.getpeercert(binary_form=True)
+            details = _decode_cert_der(der) if der else {}
+            details.setdefault("issuer", {})
+            details.setdefault("subject", {})
+            details.setdefault("valid_from", "")
+            details.setdefault("valid_until", "")
+        details["cipher"] = cipher[0] if cipher else None
+        return details
     except Exception as e:
         return {"error": str(e)}
     finally:
@@ -699,6 +844,11 @@ async def get_ssl_info(target: str, port: int = 443) -> dict:
                 await writer.wait_closed()
             except OSError:
                 pass
+
+
+def _url_host(target: str) -> str:
+    """Bracket IPv6 literals for URL building."""
+    return f"[{target}]" if ":" in target else target
 
 
 async def detect_web_tech(url: str) -> dict:
@@ -784,6 +934,18 @@ async def dns_enum(domain: str, wordlist: str = None,
     return [r for r in results if r is not None]
 
 
+def _ping_command(ip: str, system: str | None = None) -> list[str]:
+    """One-ping command per OS: Windows uses -n/-w (ms), macOS -W is
+    milliseconds, Linux iputils -W is seconds. The Linux form on
+    Windows/macOS silently finds no hosts."""
+    system = system or platform.system()
+    if system == "Windows":
+        return ["ping", "-n", "1", "-w", "1000", ip]
+    if system == "Darwin":
+        return ["ping", "-c", "1", "-W", "1000", ip]
+    return ["ping", "-c", "1", "-W", "1", ip]
+
+
 async def network_discovery(network: str, concurrency: int = 100,
                             max_hosts: int = 4096) -> list[dict]:
     """Discover devices in an IP range using a concurrent ping sweep.
@@ -806,7 +968,7 @@ async def network_discovery(network: str, concurrency: int = 100,
             proc = None
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    'ping', '-c', '1', '-W', '1', str(ip),
+                    *_ping_command(str(ip)),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE
                 )
@@ -932,7 +1094,8 @@ def save_results(results: dict, output_file: str = "scan_results.json",
 
 
 async def auto_scan(target: str, concurrency: int = 100,
-                    exclude_ports: list[int] | None = None) -> dict:
+                    exclude_ports: list[int] | None = None,
+                    timeout: float = 2.0) -> dict:
     """Auto-detect open ports and run appropriate enumeration.
 
     ``exclude_ports`` (--exclude-ports) is subtracted from the top100
@@ -947,7 +1110,8 @@ async def auto_scan(target: str, concurrency: int = 100,
         logger.info(
             f"Excluding {len(COMMON_PORTS['top100']) - len(quick_ports)} "
             f"of {len(COMMON_PORTS['top100'])} port(s) via --exclude-ports")
-    open_ports = await scan_ports(target, quick_ports, concurrency)
+    open_ports = await scan_ports(target, quick_ports, concurrency,
+                                  timeout)
 
     symbol = status_symbol('open' if open_ports else 'warning', sys.stderr)
     logger.info(f"  {symbol} Found {len(open_ports)} open port(s): "
@@ -999,14 +1163,14 @@ async def _enrich_auto_port(target: str, port_info: dict) -> dict:
     # Service-specific enumeration. HTTPS ports get both the web
     # fingerprint and the certificate details.
     if port in HTTP_PORTS:
-        url = f"http://{target}" if port == 80 else f"http://{target}:{port}"
+        url = f"http://{_url_host(target)}" if port == 80 else f"http://{_url_host(target)}:{port}"
         web_info = await detect_web_tech(url)
         port_result["web"] = web_info
         if web_info.get("tech_detected"):
             logger.info(f"     Tech: {', '.join(web_info['tech_detected'])}")
 
     if port in HTTPS_PORTS:
-        url = f"https://{target}" if port == 443 else f"https://{target}:{port}"
+        url = f"https://{_url_host(target)}" if port == 443 else f"https://{_url_host(target)}:{port}"
         web_info = await detect_web_tech(url)
         port_result["web"] = web_info
         if web_info.get("tech_detected"):
@@ -1171,6 +1335,20 @@ async def run_scan(args, parser) -> dict:
     }
 
     excluded = getattr(args, 'exclude_ports', None)
+    if args.scan_type in ('port', 'auto'):
+        # A name that does not resolve is an error, not a clean
+        # "0 open ports" scan.
+        try:
+            ipaddress.ip_address(args.target)
+        except ValueError:
+            try:
+                await asyncio.to_thread(
+                    socket.getaddrinfo, args.target, None)
+            except socket.gaierror as e:
+                logger.error(
+                    f"  {status_symbol('error', sys.stderr)} "
+                    f"DNS resolution failed for {args.target}: {e}")
+                sys.exit(1)
     if excluded and args.scan_type not in ('port', 'auto'):
         parser.error("--exclude-ports works with port and auto scans")
 
@@ -1178,7 +1356,8 @@ async def run_scan(args, parser) -> dict:
     if args.scan_type == 'auto':
         try:
             return await auto_scan(args.target, args.concurrency,
-                                   exclude_ports=excluded)
+                                   exclude_ports=excluded,
+                                   timeout=args.timeout)
         except ValueError as e:
             parser.error(str(e))
 
@@ -1232,7 +1411,7 @@ async def run_scan(args, parser) -> dict:
             ):
                 scheme = "https" if port_info["port"] in HTTPS_PORTS else "http"
                 result["web"] = await detect_web_tech(
-                    f"{scheme}://{args.target}:{port_info['port']}"
+                    f"{scheme}://{_url_host(args.target)}:{port_info['port']}"
                 )
             if args.ssl_info and port_info["port"] in HTTPS_PORTS:
                 result["ssl"] = await get_ssl_info(args.target, port_info["port"])
